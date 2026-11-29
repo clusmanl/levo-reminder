@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Levo Reminder</string>
+    <string name="title_activity_main">Levo Reminder</string>
+    <string name="package_name">com.clusmanl.levoreminder</string>
+    <string name="custom_url_scheme">com.clusmanl.levoreminder</string>
+</resources>

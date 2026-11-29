@@ -17,7 +17,10 @@ $RECYCLE.BIN/
 log.txt
 npm-debug.log*
 
-/android
+# Dossier Android versionné (code natif, manifeste durci) ; build et fichiers locaux exclus
+/android/.idea
+/android/.kotlin
+/android/app/release
 /.idea
 /.ionic
 /.sass-cache
@@ -35,5 +38,9 @@ npm-debug.log*
 # PNG générés par `npm run icons`
 /resources/*.png
 
-levo-release.jks
+# Clés de signature : jamais dans le dépôt
+*.jks
+*.keystore
+keystore.properties
+key.properties
 Release
