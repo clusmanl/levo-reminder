@@ -1,0 +1,3 @@
+# Fichiers qui doivent garder des fins de ligne LF
+*.patch text eol=lf
+android/gradlew text eol=lf
