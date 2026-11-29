@@ -16,7 +16,7 @@ import './theme/variables.css';
 import './theme/overrides.css';
 
 import { useMedications } from './stores/medications';
-import { initNotifications } from './services/notifications';
+import { initNotifications, setupNotifications } from './services/notifications';
 import { createNotificationHandlers } from './services/notificationHandlers';
 import { hideNavigationBar } from './services/systemBars';
 import { locale } from './i18n';
@@ -32,6 +32,13 @@ const { onOpen, onTaken } = createNotificationHandlers(store, (path) => router.p
 
 (async () => {
   // L'appli doit se monter même si le stockage ou les notifications échouent.
+  // Ordre impératif : canal et types d'action AVANT store.init() (qui planifie) ; le plugin lit les
+  // actions (bouton « Pris ») au moment de schedule(). Les écouteurs viennent après le chargement des données.
+  try {
+    await setupNotifications();
+  } catch (e) {
+    console.error(e);
+  }
   try {
     await store.init();
   } catch (e) {
@@ -40,8 +47,8 @@ const { onOpen, onTaken } = createNotificationHandlers(store, (path) => router.p
   try {
     await initNotifications(
       onOpen,
-      // Retour au premier plan → barre de navigation re-masquée, données relues (le bouton « Pris »
-      // a pu écrire en arrière-plan) puis notifications replanifiées.
+      // Retour au premier plan (peut être signalé plusieurs fois) → barre de navigation re-masquée, données
+      // relues (le bouton « Pris » a pu écrire en arrière-plan), notifications replanifiées seulement si le plan a changé.
       () => {
         hideNavigationBar();
         store.reload().catch(console.error);

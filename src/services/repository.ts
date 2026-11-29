@@ -106,7 +106,9 @@ export function parseAppData(raw: unknown): AppData {
   }
 
   const minNext = medications.reduce((max, m) => Math.max(max, m.numId), 0) + 1;
-  const nextNumId = isInt(raw.nextNumId, 1, Number.MAX_SAFE_INTEGER) ? Math.max(raw.nextNumId, minNext) : minNext;
+  // Borné à MAX_NUM_ID + 1 : au-delà, add() refuse de créer un médicament (identifiants Int32).
+  const stored = isInt(raw.nextNumId, 1, Number.MAX_SAFE_INTEGER) ? Math.min(raw.nextNumId, MAX_NUM_ID + 1) : minNext;
+  const nextNumId = Math.max(stored, minNext);
   return { version: 1, nextNumId, medications };
 }
 

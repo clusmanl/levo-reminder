@@ -1,6 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { App } from '@capacitor/app';
-import { LocalNotifications } from '@capacitor/local-notifications';
+import { LocalNotifications, type PendingLocalNotificationSchema } from '@capacitor/local-notifications';
 import { addDays, dateKey, isDateKey, isDue, type Medication } from '@/models/medication';
 import { locale, t } from '@/i18n';
 import { MESSAGES } from './notificationMessages';
@@ -134,6 +134,47 @@ export async function ensurePermissions(): Promise<boolean> {
   return true;
 }
 
+/** Exécute une étape d'initialisation : un échec est journalisé (sans donnée) et n'empêche pas les suivantes. */
+async function attempt(step: string, fn: () => unknown) {
+  try {
+    await fn();
+  } catch (e) {
+    console.error(`Notifications : étape « ${step} » échouée`, e);
+  }
+}
+
+/**
+ * Canal et types d'action, À FAIRE AVANT TOUTE PLANIFICATION : le plugin lit les actions du type
+ * (bouton « Pris ») au moment de schedule(), pas au moment où la notification s'affiche.
+ */
+export async function setupNotifications() {
+  if (!native()) return;
+
+  // Contenu masqué sur l'écran verrouillé (visibility 0 = PRIVATE) ; nouvel id car un canal existant ne se modifie pas.
+  await attempt('deleteChannel', () => LocalNotifications.deleteChannel({ id: LEGACY_CHANNEL_ID }));
+  await attempt('createChannel', () =>
+    LocalNotifications.createChannel({
+      id: CHANNEL_ID,
+      name: t.notifications.channelName,
+      description: t.notifications.channelDescription,
+      importance: 5,
+      visibility: 0,
+      vibration: true,
+    }),
+  );
+
+  // Bouton « Pris » directement dans la notification.
+  await attempt('registerActionTypes', () =>
+    LocalNotifications.registerActionTypes({
+      types: [{ id: ACTION_TYPE_ID, actions: [{ id: ACTION_TAKEN, title: t.notifications.takenAction, foreground: false }] }],
+    }),
+  );
+}
+
+/**
+ * Écouteurs : clic / bouton « Pris » et retours au premier plan (resume, appStateChange, visibilitychange :
+ * ils arrivent souvent ensemble, `onResume` doit donc être peu coûteux et idempotent).
+ */
 export async function initNotifications(
   onOpen: (medId: string) => void,
   onResume: () => void,
@@ -141,37 +182,29 @@ export async function initNotifications(
 ) {
   if (!native()) return;
 
-  // Contenu masqué sur l'écran verrouillé (visibility 0 = PRIVATE) ; nouvel id car un canal existant ne se modifie pas.
-  try {
-    await LocalNotifications.deleteChannel({ id: LEGACY_CHANNEL_ID });
-  } catch {
-    /* absent : rien à supprimer */
-  }
-  await LocalNotifications.createChannel({
-    id: CHANNEL_ID,
-    name: t.notifications.channelName,
-    description: t.notifications.channelDescription,
-    importance: 5,
-    visibility: 0,
-    vibration: true,
-  });
+  await attempt('actionListener', () =>
+    LocalNotifications.addListener('localNotificationActionPerformed', (event) => {
+      // Les extras viennent d'un intent : on ne leur fait pas confiance.
+      const extra = event.notification?.extra as Record<string, unknown> | undefined;
+      const medId = extra?.medId;
+      if (typeof medId !== 'string' || !medId) return;
+      const date = extra?.date;
+      if (event.actionId === ACTION_TAKEN && isDateKey(date)) onTaken(medId, date);
+      else onOpen(medId);
+    }),
+  );
 
-  // Bouton « Pris » directement dans la notification.
-  await LocalNotifications.registerActionTypes({
-    types: [{ id: ACTION_TYPE_ID, actions: [{ id: ACTION_TAKEN, title: t.notifications.takenAction, foreground: false }] }],
-  });
-
-  await LocalNotifications.addListener('localNotificationActionPerformed', (event) => {
-    // Les extras viennent d'un intent : on ne leur fait pas confiance.
-    const extra = event.notification?.extra as Record<string, unknown> | undefined;
-    const medId = extra?.medId;
-    if (typeof medId !== 'string' || !medId) return;
-    const date = extra?.date;
-    if (event.actionId === ACTION_TAKEN && isDateKey(date)) onTaken(medId, date);
-    else onOpen(medId);
-  });
-
-  await App.addListener('resume', onResume);
+  await attempt('appResume', () => App.addListener('resume', onResume));
+  await attempt('appStateChange', () =>
+    App.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) onResume();
+    }),
+  );
+  await attempt('visibilitychange', () =>
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') onResume();
+    }),
+  );
 }
 
 async function pendingIdsFor(numId: number): Promise<number[]> {
@@ -191,6 +224,8 @@ export async function cancelForMedication(med: Pick<Medication, 'id' | 'numId'>)
 }
 
 export interface ScheduleOptions {
+  /** Ne touche aux notifications en attente que si le plan calculé diffère (mêmes id + date = rien à faire). */
+  onlyIfChanged?: boolean;
   /** Médicament modifié : ses notifications déjà affichées sont retirées (celles des autres sont laissées en place). */
   clearShownFor?: string;
 }
@@ -207,11 +242,20 @@ export function scheduleAll(meds: Medication[], options: ScheduleOptions = {}): 
 
 let queue: Promise<void> = Promise.resolve();
 
-async function doScheduleAll(meds: Medication[], { clearShownFor }: ScheduleOptions) {
+/** Même ensemble d'(id, date) entre le plan et les notifications en attente (getPending renvoie schedule.at). */
+function samePlan(plan: PlannedNotification[], pending: PendingLocalNotificationSchema[]): boolean {
+  if (plan.length !== pending.length) return false;
+  const wanted = new Set(plan.map((p) => `${p.id}@${p.at.getTime()}`));
+  return pending.every((n) => {
+    const at = n.schedule?.at ? new Date(n.schedule.at).getTime() : NaN;
+    return wanted.has(`${n.id}@${at}`);
+  });
+}
+
+async function doScheduleAll(meds: Medication[], { clearShownFor, onlyIfChanged }: ScheduleOptions) {
   if (!native()) return;
 
   const { notifications: pending } = await LocalNotifications.getPending();
-  if (pending.length) await LocalNotifications.cancel({ notifications: pending.map((n) => ({ id: n.id })) });
 
   // Affichées : on ne retire que celles devenues sans objet (prise enregistrée, médicament supprimé,
   // désactivé ou modifié), pas celles des autres jours ou médicaments.
@@ -228,6 +272,9 @@ async function doScheduleAll(meds: Medication[], { clearShownFor }: ScheduleOpti
   if (stale.length) await LocalNotifications.removeDeliveredNotifications({ notifications: stale });
 
   const plan = planNotifications(meds);
+  if (onlyIfChanged && samePlan(plan, pending)) return;
+
+  if (pending.length) await LocalNotifications.cancel({ notifications: pending.map((n) => ({ id: n.id })) });
   if (!plan.length) return;
   await LocalNotifications.schedule({
     notifications: plan.map((p) => {

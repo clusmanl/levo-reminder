@@ -4,6 +4,7 @@ import { setLocale } from '@/i18n';
 import { MESSAGES } from '@/services/notificationMessages';
 
 const native = vi.hoisted(() => ({ value: true }));
+const App = vi.hoisted(() => ({ addListener: vi.fn() }));
 const LocalNotifications = vi.hoisted(() => ({
   checkPermissions: vi.fn(),
   requestPermissions: vi.fn(),
@@ -21,7 +22,7 @@ const LocalNotifications = vi.hoisted(() => ({
 }));
 
 vi.mock('@capacitor/core', () => ({ Capacitor: { isNativePlatform: () => native.value } }));
-vi.mock('@capacitor/app', () => ({ App: { addListener: vi.fn() } }));
+vi.mock('@capacitor/app', () => ({ App }));
 vi.mock('@capacitor/local-notifications', () => ({ LocalNotifications }));
 
 import {
@@ -35,6 +36,7 @@ import {
   planNotifications,
   REPEAT_INTAKES,
   scheduleAll,
+  setupNotifications,
 } from '@/services/notifications';
 
 function makeMed(overrides: Partial<Medication> = {}): Medication {
@@ -64,6 +66,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date(2026, 9, 3, 8, 0)); // 3 oct. 2026, 08:00 (heure locale)
   Object.values(LocalNotifications).forEach((fn) => fn.mockReset());
+  App.addListener.mockReset();
   LocalNotifications.getPending.mockResolvedValue({ notifications: [] });
   LocalNotifications.getDeliveredNotifications.mockResolvedValue({ notifications: [] });
 });
@@ -304,6 +307,49 @@ describe('scheduleAll', () => {
   });
 });
 
+describe('scheduleAll avec onlyIfChanged', () => {
+  const pendingFromPlan = () => scheduled().map((n) => ({ id: n.id, schedule: { at: n.schedule.at.toISOString() } }));
+
+  it('ne touche à rien si le plan est identique aux notifications en attente', async () => {
+    const meds = [makeMed({ maxRepeats: 1 })];
+    await scheduleAll(meds);
+    LocalNotifications.getPending.mockResolvedValue({ notifications: pendingFromPlan() });
+    LocalNotifications.cancel.mockClear();
+    LocalNotifications.schedule.mockClear();
+
+    await scheduleAll(meds, { onlyIfChanged: true });
+    expect(LocalNotifications.cancel).not.toHaveBeenCalled();
+    expect(LocalNotifications.schedule).not.toHaveBeenCalled();
+  });
+
+  it('replanifie si une date diffère, si une notification manque ou si une est en trop', async () => {
+    const meds = [makeMed({ maxRepeats: 0 })];
+    await scheduleAll(meds);
+    const pending = pendingFromPlan();
+    const check = async (list: unknown[]) => {
+      LocalNotifications.getPending.mockResolvedValue({ notifications: list });
+      LocalNotifications.schedule.mockClear();
+      await scheduleAll(meds, { onlyIfChanged: true });
+      expect(LocalNotifications.schedule).toHaveBeenCalledTimes(1);
+    };
+    await check([{ ...pending[0], schedule: { at: new Date(2026, 9, 3, 11, 0).toISOString() } }, ...pending.slice(1)]);
+    await check(pending.slice(1));
+    await check([...pending, { id: 999, schedule: { at: new Date(2030, 0, 1).toISOString() } }]);
+  });
+
+  it('retire quand même les notifications affichées devenues sans objet', async () => {
+    const meds = [makeMed({ maxRepeats: 0, log: { '2026-10-02': { status: 'taken' as const, at: '' } } })];
+    await scheduleAll(meds);
+    const shown = { id: 1, extra: { medId: 'med-1', date: '2026-10-02' } };
+    LocalNotifications.getPending.mockResolvedValue({ notifications: pendingFromPlan() });
+    LocalNotifications.getDeliveredNotifications.mockResolvedValue({ notifications: [shown] });
+    LocalNotifications.schedule.mockClear();
+    await scheduleAll(meds, { onlyIfChanged: true });
+    expect(LocalNotifications.removeDeliveredNotifications).toHaveBeenCalledWith({ notifications: [shown] });
+    expect(LocalNotifications.schedule).not.toHaveBeenCalled();
+  });
+});
+
 describe('cancelForMedication', () => {
   it('annule les notifications en attente de ce médicament seulement', async () => {
     LocalNotifications.getPending.mockResolvedValue({
@@ -329,6 +375,7 @@ describe('actions de notification', () => {
     const onOpen = vi.fn();
     const onResume = vi.fn();
     const onTaken = vi.fn();
+    await setupNotifications();
     await initNotifications(onOpen, onResume, onTaken);
     const call = LocalNotifications.addListener.mock.calls.find(
       ([name]) => name === 'localNotificationActionPerformed',
@@ -346,6 +393,7 @@ describe('actions de notification', () => {
 
   it("n'enregistre rien hors plateforme native", async () => {
     native.value = false;
+    await setupNotifications();
     await initNotifications(vi.fn(), vi.fn(), vi.fn());
     expect(LocalNotifications.registerActionTypes).not.toHaveBeenCalled();
   });
@@ -401,7 +449,7 @@ describe('actions de notification', () => {
 
 describe('canal de notification', () => {
   it("crée un canal v2 à visibilité privée et supprime l'ancien canal", async () => {
-    await initNotifications(vi.fn(), vi.fn(), vi.fn());
+    await setupNotifications();
     expect(LocalNotifications.deleteChannel).toHaveBeenCalledWith({ id: 'levo-reminders' });
     expect(LocalNotifications.createChannel).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'levo-reminders-v2', visibility: 0 }),
@@ -409,9 +457,59 @@ describe('canal de notification', () => {
   });
 
   it("démarre même si la suppression de l'ancien canal échoue", async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     LocalNotifications.deleteChannel.mockRejectedValue(new Error('absent'));
-    await expect(initNotifications(vi.fn(), vi.fn(), vi.fn())).resolves.toBeUndefined();
+    await expect(setupNotifications()).resolves.toBeUndefined();
     expect(LocalNotifications.createChannel).toHaveBeenCalled();
+    expect(LocalNotifications.registerActionTypes).toHaveBeenCalled();
+  });
+
+  it("un échec de createChannel n'empêche pas registerActionTypes", async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    LocalNotifications.createChannel.mockRejectedValue(new Error('boom'));
+    await expect(setupNotifications()).resolves.toBeUndefined();
+    expect(LocalNotifications.registerActionTypes).toHaveBeenCalled();
+  });
+});
+
+describe("ordre d'initialisation", () => {
+  it('registerActionTypes et createChannel précèdent schedule', async () => {
+    await setupNotifications();
+    await scheduleAll([makeMed()]);
+    const order = (fn: { mock: { invocationCallOrder: number[] } }) => fn.mock.invocationCallOrder[0];
+    expect(order(LocalNotifications.registerActionTypes)).toBeLessThan(order(LocalNotifications.schedule));
+    expect(order(LocalNotifications.createChannel)).toBeLessThan(order(LocalNotifications.schedule));
+  });
+});
+
+describe('écouteurs de retour au premier plan', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('resume, appStateChange (actif) et visibilitychange (visible) appellent onResume', async () => {
+    const onResume = vi.fn();
+    await initNotifications(vi.fn(), onResume, vi.fn());
+    const handler = (name: string) => App.addListener.mock.calls.find(([n]) => n === name)?.[1];
+
+    handler('resume')();
+    handler('appStateChange')({ isActive: true });
+    expect(onResume).toHaveBeenCalledTimes(2);
+    handler('appStateChange')({ isActive: false });
+    expect(onResume).toHaveBeenCalledTimes(2);
+
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(onResume).toHaveBeenCalledTimes(3);
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(onResume).toHaveBeenCalledTimes(3);
+  });
+
+  it("l'échec d'un écouteur n'empêche pas les suivants", async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    LocalNotifications.addListener.mockRejectedValue(new Error('boom'));
+    await initNotifications(vi.fn(), vi.fn(), vi.fn());
+    expect(App.addListener).toHaveBeenCalledWith('resume', expect.any(Function));
+    expect(App.addListener).toHaveBeenCalledWith('appStateChange', expect.any(Function));
   });
 });
 

@@ -10,6 +10,7 @@ import android.content.SharedPreferences;
 import android.os.Build;
 import com.capacitorjs.plugins.localnotifications.NotificationStorage;
 import com.capacitorjs.plugins.localnotifications.TimedNotificationPublisher;
+import java.text.ParsePosition;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -40,14 +41,12 @@ public class TakenActionReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
-        final PendingResult result = goAsync();
+        // Tout est synchrone (SharedPreferences en commit(), annulations) : pas de goAsync().
         try {
             handle(context.getApplicationContext(), intent);
         } catch (Exception e) {
             // Aucune donnée de santé dans les journaux.
             android.util.Log.w("TakenActionReceiver", "Action Pris ignoree : " + e.getClass().getSimpleName());
-        } finally {
-            result.finish();
         }
     }
 
@@ -55,11 +54,19 @@ public class TakenActionReceiver extends BroadcastReceiver {
         String medId = intent.getStringExtra("medId");
         String date = intent.getStringExtra("date");
         int notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, Integer.MIN_VALUE);
-        if (medId == null || medId.isEmpty() || date == null || !DATE_KEY.matcher(date).matches()) return;
+        if (medId == null || medId.isEmpty() || date == null || !isDateKey(date)) return;
         if (notificationId < 0) return; // inclut Integer.MIN_VALUE (extra absent)
 
         if (!recordTaken(context, medId, date)) return;
         cancelDay(context, notificationId - (notificationId % 100));
+    }
+
+    /** Équivalent de isDateKey (models/medication.ts) : format YYYY-MM-DD ET vrai jour du calendrier. */
+    private static boolean isDateKey(String date) {
+        if (!DATE_KEY.matcher(date).matches()) return false;
+        SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+        format.setLenient(false);
+        return format.parse(date, new ParsePosition(0)) != null;
     }
 
     /** Écrit la prise ; false si le médicament est introuvable ou si les données sont illisibles. */

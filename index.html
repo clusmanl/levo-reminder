@@ -1,5 +1,11 @@
 <!DOCTYPE html>
 <html lang="fr">
+  <!--
+    La balise ouvrante de l'en-tête doit rester exactement « head », sans attribut, et ce commentaire ne doit
+    pas en reproduire le texte avec chevrons : Capacitor Android injecte son pont JS juste après la première
+    occurrence de cette chaîne exacte. Sinon, il se rabat sur la balise fermante, donc APRÈS la balise meta
+    de la CSP, et le script injecté serait bloqué ou exécuté hors du contrôle prévu.
+  -->
   <head>
     <meta charset="utf-8" />
     <title>Levo Reminder</title>

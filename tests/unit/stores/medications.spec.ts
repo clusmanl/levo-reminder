@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { newDraft, type Medication } from '@/models/medication';
+import { MAX_NUM_ID } from '@/services/repository';
 
 const repo = vi.hoisted(() => ({ load: vi.fn(), save: vi.fn() }));
 const notif = vi.hoisted(() => ({
@@ -8,13 +9,24 @@ const notif = vi.hoisted(() => ({
   scheduleAll: vi.fn(),
 }));
 
-vi.mock('@/services/repository', () => ({ LocalRepository: class { load = repo.load; save = repo.save; } }));
+vi.mock('@/services/repository', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/repository')>()),
+  LocalRepository: class { load = repo.load; save = repo.save; },
+}));
 vi.mock('@/services/notifications', () => notif);
 
 // Le store est un singleton de module : on le recharge pour chaque test.
+// Le dépôt simulé se comporte comme un vrai stockage : load() renvoie ce que save() (ou un écrivain externe) a écrit.
+let stored: unknown;
+const writeExternally = (data: unknown) => {
+  stored = JSON.parse(JSON.stringify(data));
+};
+
 async function freshStore(initial: { nextNumId?: number; medications?: Medication[] } = {}) {
   vi.resetModules();
-  repo.load.mockResolvedValue({ version: 1, nextNumId: 1, medications: [], ...initial });
+  writeExternally({ version: 1, nextNumId: 1, medications: [], ...initial });
+  repo.load.mockImplementation(async () => JSON.parse(JSON.stringify(stored)));
+  repo.save.mockImplementation(async (data: unknown) => writeExternally(data));
   const { useMedications } = await import('@/stores/medications');
   const store = useMedications();
   await store.init();
@@ -61,6 +73,89 @@ describe('add', () => {
     const med = await store.add(d);
     d.frequency = { kind: 'weekdays', days: [1] };
     expect(med.frequency).toEqual({ kind: 'daily' });
+  });
+});
+
+describe('add (limite de numId)', () => {
+  it('refuse de créer un médicament au-delà de MAX_NUM_ID, sans rien écrire', async () => {
+    const store = await freshStore({ nextNumId: MAX_NUM_ID });
+    expect((await store.add(draft('dernier'))).numId).toBe(MAX_NUM_ID);
+
+    repo.save.mockClear();
+    await expect(store.add(draft('de trop'))).rejects.toThrow(/maximal/);
+    expect(repo.save).not.toHaveBeenCalled();
+    expect(store.medications.value).toHaveLength(1);
+  });
+});
+
+describe('écriture externe (TakenActionReceiver)', () => {
+  const entry = { status: 'taken' as const, at: '2026-10-03T08:00:00.000Z' };
+
+  /** Simule le receiver : ajoute une prise directement dans le stockage, sans passer par le store. */
+  function externalTaken(id: string, day: string) {
+    const data = JSON.parse(JSON.stringify(stored));
+    data.medications.find((m: Medication) => m.id === id).log[day] = entry;
+    writeExternally(data);
+  }
+
+  it.each([
+    ['add', (s: Awaited<ReturnType<typeof freshStore>>) => s.add(draft('B'))],
+    ['update', (s: Awaited<ReturnType<typeof freshStore>>, id: string) => s.update(id, { ...draft('Renommé'), time: '07:00' })],
+    ['setIntake', (s: Awaited<ReturnType<typeof freshStore>>, id: string) => s.setIntake(id, '2026-10-04', 'skipped')],
+    ['remove (autre médicament)', (s: Awaited<ReturnType<typeof freshStore>>) => s.remove('autre')],
+  ])('la prise externe est conservée après %s', async (_name, mutate) => {
+    const a = { ...newDraft(), name: 'A', id: 'a', numId: 1, createdAt: '', log: {} };
+    const other = { ...newDraft(), name: 'Autre', id: 'autre', numId: 2, createdAt: '', log: {} };
+    const store = await freshStore({ nextNumId: 3, medications: [a, other] });
+
+    externalTaken('a', '2026-10-03'); // le store en mémoire ne la connaît pas
+    expect(store.get('a')!.log).toEqual({});
+    await mutate(store, 'a');
+
+    const saved = (stored as { medications: Medication[] }).medications.find((m) => m.id === 'a')!;
+    expect(saved.log['2026-10-03']).toEqual(entry);
+    expect(store.get('a')!.log['2026-10-03']).toEqual(entry);
+    // Les relances sont planifiées à partir de l'état fusionné : le jour pris n'est plus à relancer.
+    const lastMeds = notif.scheduleAll.mock.calls.at(-1)![0] as Medication[];
+    expect(lastMeds.find((m) => m.id === 'a')!.log['2026-10-03']).toEqual(entry);
+  });
+
+  it('update (brouillon) ne touche pas au journal', async () => {
+    const store = await freshStore();
+    const med = await store.add(draft());
+    await store.setIntake(med.id, '2026-10-03', 'taken');
+    await store.update(med.id, { ...draft('Autre nom') });
+    expect(store.get(med.id)!.log['2026-10-03'].status).toBe('taken');
+  });
+
+  it('les opérations sont exécutées l’une après l’autre, dans l’ordre', async () => {
+    const store = await freshStore();
+    const med = await store.add(draft());
+    const [r1, r2, r3] = await Promise.all([
+      store.setIntake(med.id, '2026-10-03', 'taken'),
+      store.setIntake(med.id, '2026-10-04', 'taken'),
+      store.update(med.id, { ...draft('X') }),
+    ]);
+    expect([r1, r2, r3]).toEqual([undefined, undefined, undefined]);
+    expect(Object.keys(store.get(med.id)!.log).sort()).toEqual(['2026-10-03', '2026-10-04']);
+    expect(store.get(med.id)!.name).toBe('X');
+  });
+
+  it("un stockage illisible (dépôt vide) n'efface pas l'état connu", async () => {
+    const store = await freshStore();
+    const med = await store.add(draft());
+    writeExternally({ version: 1, nextNumId: 1, medications: [] });
+    await store.setIntake(med.id, '2026-10-03', 'taken');
+    expect(store.get(med.id)).toBeDefined();
+  });
+
+  it('plusieurs reload en attente partagent un seul rechargement et replanifient seulement si le plan change', async () => {
+    const store = await freshStore();
+    repo.load.mockClear();
+    notif.scheduleAll.mockClear();
+    await Promise.all([store.reload(), store.reload(), store.reload()]);
+    expect(repo.load).toHaveBeenCalledTimes(1);
+    expect(notif.scheduleAll).toHaveBeenCalledWith(expect.anything(), { onlyIfChanged: true });
   });
 });
 

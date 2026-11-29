@@ -9,7 +9,7 @@ vi.mock('@capacitor/preferences', () => ({
 }));
 
 import { Preferences } from '@capacitor/preferences';
-import { LocalRepository, parseAppData, type AppData } from '@/services/repository';
+import { LocalRepository, MAX_NUM_ID, parseAppData, type AppData } from '@/services/repository';
 
 const KEY = 'levo-reminder-data';
 
@@ -134,6 +134,13 @@ describe('parseAppData', () => {
     expect(parseAppData(wrap(meds, { nextNumId: 'x' })).nextNumId).toBe(10);
     expect(parseAppData(wrap(meds, { nextNumId: 25 })).nextNumId).toBe(25);
     expect(parseAppData(wrap([], { nextNumId: -3 })).nextNumId).toBe(1);
+  });
+
+  it('borne nextNumId à MAX_NUM_ID + 1', () => {
+    expect(parseAppData(wrap([], { nextNumId: 10_000_000 })).nextNumId).toBe(MAX_NUM_ID + 1);
+    expect(parseAppData(wrap([], { nextNumId: MAX_NUM_ID + 1 })).nextNumId).toBe(MAX_NUM_ID + 1);
+    const last = [validMed({ id: 'z', numId: MAX_NUM_ID })];
+    expect(parseAppData(wrap(last, { nextNumId: 5 })).nextNumId).toBe(MAX_NUM_ID + 1);
   });
 
   describe('journal', () => {

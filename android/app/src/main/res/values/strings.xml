@@ -4,4 +4,5 @@
     <string name="title_activity_main">Levo Reminder</string>
     <string name="package_name">com.clusmanl.levoreminder</string>
     <string name="custom_url_scheme">com.clusmanl.levoreminder</string>
+    <string name="levo_public_reminder">Medication reminder</string>
 </resources>

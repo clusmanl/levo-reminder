@@ -51,13 +51,21 @@ Les données sont stockées localement sur l'appareil.
 - Identifiant de notification : `numId * 100000 + (jourDepuisEpoch % 1000) * 100 + niveau`. Le code natif retrouve ainsi les relances d'un jour (`id - id % 100`). `numId` est limité à 21473 pour rester dans un Int32.
 - Les notifications masquent leur contenu sur l'écran verrouillé (canal `levo-reminders-v2`, visibilité privée).
 
+## Ordre d'initialisation (`src/main.ts`)
+
+1. `setupNotifications()` : canal et types d'action (bouton « Pris »). À faire **avant** toute planification : le plugin lit les actions du type au moment de `schedule()`, sinon les notifications du premier lancement n'ont pas le bouton.
+2. `store.init()` : lecture du stockage puis planification (seulement si le plan diffère des notifications en attente).
+3. `initNotifications()` : écouteurs (clic, bouton « Pris », retours au premier plan : `resume`, `appStateChange`, `visibilitychange`).
+
+Le stockage a deux écrivains (le store et `TakenActionReceiver`) : toutes les opérations du store passent par une file unique et chaque modification relit le stockage avant de s'appliquer, pour ne pas écraser une prise enregistrée en arrière-plan.
+
 ## Bouton « Pris » en arrière-plan
 
-Le plugin `@capacitor/local-notifications` ouvre toujours l'appli depuis un bouton d'action. Le correctif `patches/@capacitor+local-notifications+8.3.1.patch` fait pointer l'action `taken` vers un `BroadcastReceiver` de l'appli (`TakenActionReceiver`, non exporté) au lieu d'une activité. Le receiver écrit la prise dans le stockage local (SharedPreferences `CapacitorStorage`, clé `levo-reminder-data`, même format que le store), annule les alarmes et les copies persistées par le plugin pour les relances du jour, puis retire les notifications affichées. Au retour au premier plan, le store relit le stockage (`reload`) avant de replanifier.
+Le plugin `@capacitor/local-notifications` ouvre toujours l'appli depuis un bouton d'action. Le correctif `patches/@capacitor+local-notifications+8.3.1.patch` fait pointer l'action `taken` vers un `BroadcastReceiver` de l'appli (`TakenActionReceiver`, non exporté) au lieu d'une activité. Le receiver écrit la prise dans le stockage local (SharedPreferences `CapacitorStorage`, clé `levo-reminder-data`, même format que le store), annule les alarmes et les copies persistées par le plugin pour les relances du jour, puis retire les notifications affichées. Au retour au premier plan, le store relit le stockage (`reload`) et ne replanifie que si le plan a changé. Le même correctif demande le déverrouillage de l'appareil pour valider « Pris » (Android 12+) et ajoute une version publique de la notification, sans nom de médicament, pour l'écran verrouillé (texte : ressource Android `levo_public_reminder`, EN et FR dans `android/app/src/main/res/values*/strings.xml`).
 
 ## Correctifs de dépendances (patch-package)
 
-`patch-package` s'exécute au `npm install` (script `postinstall`). Après une montée de version du plugin, vérifier que le correctif s'applique encore et régénérer le fichier (le nom contient la version) :
+`patch-package` s'exécute au `npm install` (script `postinstall`, avec `--error-on-fail` : un correctif qui ne s'applique plus fait échouer l'installation). La version de `@capacitor/local-notifications` est épinglée (sans `^`) car le correctif est lié à cette version exacte. Après une montée de version du plugin, vérifier que le correctif s'applique encore et régénérer le fichier (le nom contient la version) :
 
 ```
 npx patch-package @capacitor/local-notifications

@@ -16,8 +16,9 @@ export function createNotificationHandlers(store: HandlerStore, navigate: (path:
       if (!store.get(medId)) return;
       navigate(`/medication/${encodeURIComponent(medId)}`);
     },
-    // Bouton « Pris » : repli si l'événement arrive alors que l'appli est ouverte (en arrière-plan,
-    // TakenActionReceiver a déjà écrit la prise). Rien à faire si le jour est déjà enregistré.
+    // Bouton « Pris » : normalement traité par TakenActionReceiver (patch du plugin), qui n'envoie plus
+    // l'événement au JS. Filet de sécurité si le patch n'est pas appliqué (le plugin ouvre alors l'appli et
+    // émet l'action). Rien à faire si le jour est déjà enregistré.
     onTaken(medId: string, date: string) {
       const med = store.get(medId);
       if (!med || !isDateKey(date) || Object.hasOwn(med.log, date)) return;

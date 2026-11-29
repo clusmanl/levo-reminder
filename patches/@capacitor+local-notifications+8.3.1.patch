@@ -1,8 +1,41 @@
 diff --git a/node_modules/@capacitor/local-notifications/android/src/main/kotlin/com/capacitorjs/plugins/localnotifications/LocalNotificationManager.kt b/node_modules/@capacitor/local-notifications/android/src/main/kotlin/com/capacitorjs/plugins/localnotifications/LocalNotificationManager.kt
-index 72c31a7..c04d77a 100644
+index 72c31a7..b89d775 100644
 --- a/node_modules/@capacitor/local-notifications/android/src/main/kotlin/com/capacitorjs/plugins/localnotifications/LocalNotificationManager.kt
 +++ b/node_modules/@capacitor/local-notifications/android/src/main/kotlin/com/capacitorjs/plugins/localnotifications/LocalNotificationManager.kt
-@@ -251,13 +251,34 @@ class LocalNotificationManager(
+@@ -212,6 +212,9 @@ class LocalNotificationManager(
+         }
+ 
+         createActionIntents(localNotification, mBuilder)
++        if (localNotification.actionTypeId != null) {
++            publicVersion(localNotification, channelId)?.let { mBuilder.setPublicVersion(it) }
++        }
+         val buildNotification = mBuilder.build()
+         // A one-shot `at` already in the past (isTriggered()) fires immediately
+         // instead of going through AlarmManager for a moment that's already gone —
+@@ -235,6 +238,22 @@ class LocalNotificationManager(
+         }
+     }
+ 
++    /**
++     * Levo Reminder : version affichée sur l’écran verrouillé, sans nom de médicament (titre = nom de l’appli,
++     * texte = ressource string « levo_public_reminder » de l’appli). Réservée aux notifications à boutons d’action
++     * (celles de l’appli) ; null si la ressource est absente, pour ne pas coupler le plugin à l’appli.
++     */
++    private fun publicVersion(localNotification: LocalNotification, channelId: String): Notification? {
++        val textId = context.resources.getIdentifier(PUBLIC_TEXT_RESOURCE, "string", context.packageName)
++        if (textId == 0) return null
++        return NotificationCompat.Builder(context, channelId)
++            .setContentTitle(context.applicationInfo.loadLabel(context.packageManager))
++            .setContentText(context.getString(textId))
++            .setSmallIcon(localNotification.resolveSmallIcon(context, getDefaultSmallIcon(context)))
++            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
++            .build()
++    }
++
+     private fun createActionIntents(localNotification: LocalNotification, mBuilder: NotificationCompat.Builder) {
+         val id = localNotification.id ?: return
+         // Open intent
+@@ -251,18 +270,44 @@ class LocalNotificationManager(
          if (actionTypeId != null) {
              val actionGroup = storage.getActionGroup(actionTypeId)
              for (notificationAction in actionGroup) {
@@ -44,13 +77,24 @@ index 72c31a7..c04d77a 100644
                  val actionBuilder = NotificationCompat.Action.Builder(
                      R.drawable.ic_transparent,
                      notificationAction.title,
-@@ -510,6 +531,10 @@ class LocalNotificationManager(
+                     actionPendingIntent
+                 )
++                if (notificationAction.id == BACKGROUND_ACTION_ID) {
++                    // Levo Reminder : pas de prise validée depuis l’écran verrouillé sans déverrouiller
++                    // (Android 12+ ; sans effet avant).
++                    actionBuilder.setAuthenticationRequired(true)
++                }
+                 if (notificationAction.isInput()) {
+                     val remoteInput = RemoteInput.Builder(REMOTE_INPUT_KEY).setLabel(notificationAction.title).build()
+                     actionBuilder.addRemoteInput(remoteInput)
+@@ -510,6 +555,11 @@ class LocalNotificationManager(
  
          private const val DEFAULT_PRESS_ACTION = "tap"
  
 +        // Action traitée en arrière-plan par un BroadcastReceiver de l'appli (patch Levo Reminder).
 +        private const val BACKGROUND_ACTION_ID = "taken"
 +        private const val BACKGROUND_ACTION_RECEIVER = "com.clusmanl.levoreminder.TakenActionReceiver"
++        private const val PUBLIC_TEXT_RESOURCE = "levo_public_reminder"
 +
          private var defaultSoundID = AssetUtil.RESOURCE_ID_ZERO_VALUE
          private var defaultSmallIconID = AssetUtil.RESOURCE_ID_ZERO_VALUE
