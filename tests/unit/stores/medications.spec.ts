@@ -6,7 +6,6 @@ const notif = vi.hoisted(() => ({
   cancelForMedication: vi.fn(),
   ensurePermissions: vi.fn(),
   scheduleAll: vi.fn(),
-  scheduleForMedication: vi.fn(),
 }));
 
 vi.mock('@/services/repository', () => ({ LocalRepository: class { load = repo.load; save = repo.save; } }));
@@ -53,7 +52,7 @@ describe('add', () => {
       expect.objectContaining({ nextNumId: 7, medications: expect.arrayContaining([a, b]) }),
     );
     expect(notif.ensurePermissions).toHaveBeenCalled();
-    expect(notif.scheduleForMedication).toHaveBeenCalledWith(a);
+    expect(notif.scheduleAll).toHaveBeenLastCalledWith(expect.arrayContaining([a]));
   });
 
   it('ne partage pas la fréquence avec le brouillon', async () => {
@@ -69,11 +68,11 @@ describe('update', () => {
   it('applique le brouillon, persiste et replanifie', async () => {
     const store = await freshStore();
     const med = await store.add(draft());
-    notif.scheduleForMedication.mockClear();
+    notif.scheduleAll.mockClear();
 
     await store.update(med.id, { ...draft('Nouveau'), time: '07:30' });
     expect(store.get(med.id)).toMatchObject({ name: 'Nouveau', time: '07:30' });
-    expect(notif.scheduleForMedication).toHaveBeenCalledWith(store.get(med.id));
+    expect(notif.scheduleAll).toHaveBeenCalledWith(store.medications.value, { clearShownFor: med.id });
   });
 
   it('ignore un id inconnu', async () => {
@@ -91,6 +90,15 @@ describe('remove', () => {
     expect(notif.cancelForMedication).toHaveBeenCalledWith(expect.objectContaining({ id: med.id }));
     expect(store.get(med.id)).toBeUndefined();
     expect(repo.save).toHaveBeenLastCalledWith(expect.objectContaining({ medications: [] }));
+  });
+
+  it('replanifie les autres médicaments (budget libéré)', async () => {
+    const store = await freshStore();
+    const a = await store.add(draft('A'));
+    const b = await store.add(draft('B'));
+    notif.scheduleAll.mockClear();
+    await store.remove(a.id);
+    expect(notif.scheduleAll).toHaveBeenCalledWith([expect.objectContaining({ id: b.id })]);
   });
 });
 
@@ -112,9 +120,52 @@ describe('setIntake', () => {
   it('replanifie après chaque changement (pour stopper ou rétablir les relances)', async () => {
     const store = await freshStore();
     const med = await store.add(draft());
-    notif.scheduleForMedication.mockClear();
+    notif.scheduleAll.mockClear();
     await store.setIntake(med.id, '2026-10-03', 'taken');
-    expect(notif.scheduleForMedication).toHaveBeenCalledTimes(1);
+    expect(notif.scheduleAll).toHaveBeenCalledTimes(1);
     expect(repo.save).toHaveBeenCalled();
+  });
+
+  it('rejette une clé de date invalide sans rien écrire', async () => {
+    const store = await freshStore();
+    const med = await store.add(draft());
+    repo.save.mockClear();
+    notif.scheduleAll.mockClear();
+    for (const day of ['__proto__', '2026-13-40', '03/10/2026', '', 'constructor']) {
+      await store.setIntake(med.id, day, 'taken');
+    }
+    expect(store.get(med.id)!.log).toEqual({});
+    expect(repo.save).not.toHaveBeenCalled();
+    expect(notif.scheduleAll).not.toHaveBeenCalled();
+  });
+});
+
+describe('reload', () => {
+  it('relit le stockage (prise écrite en arrière-plan) puis replanifie', async () => {
+    const existing = { ...newDraft(), name: 'A', id: 'a', numId: 1, createdAt: '', log: {} };
+    const store = await freshStore({ nextNumId: 2, medications: [existing] });
+    expect(store.get('a')!.log).toEqual({});
+
+    const entry = { status: 'taken' as const, at: '2026-10-03T08:00:00.000Z' };
+    repo.load.mockResolvedValue({
+      version: 1,
+      nextNumId: 3,
+      medications: [{ ...existing, log: { '2026-10-03': entry } }],
+    });
+    notif.scheduleAll.mockClear();
+    await store.reload();
+
+    expect(store.get('a')!.log['2026-10-03']).toEqual(entry);
+    expect(notif.scheduleAll).toHaveBeenCalledTimes(1);
+    expect((await store.add(draft('B'))).numId).toBe(3);
+  });
+
+  it('init ne recharge pas une seconde fois, reload si', async () => {
+    const store = await freshStore();
+    repo.load.mockClear();
+    await store.init();
+    expect(repo.load).not.toHaveBeenCalled();
+    await store.reload();
+    expect(repo.load).toHaveBeenCalledTimes(1);
   });
 });

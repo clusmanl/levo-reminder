@@ -5,6 +5,7 @@ import {
   dateKey,
   daysBetween,
   describeFrequency,
+  isDateKey,
   isDue,
   newDraft,
   parseDateKey,
@@ -21,6 +22,13 @@ describe('dates', () => {
   it('dateKey formate en YYYY-MM-DD avec zéros', () => {
     expect(dateKey(new Date(2026, 0, 5))).toBe('2026-01-05');
     expect(dateKey(new Date(2026, 11, 31))).toBe('2026-12-31');
+  });
+
+  it('isDateKey accepte les vrais jours et rejette le reste', () => {
+    for (const ok of ['2026-10-03', '2028-02-29']) expect(isDateKey(ok)).toBe(true);
+    for (const bad of ['2026-02-29', '2026-13-01', '2026-1-1', '__proto__', '', '2026-10-03x', null, 20261003]) {
+      expect(isDateKey(bad)).toBe(false);
+    }
   });
 
   it("parseDateKey est l'inverse de dateKey", () => {

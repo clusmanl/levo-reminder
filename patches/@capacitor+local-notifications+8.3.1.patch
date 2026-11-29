@@ -1,0 +1,57 @@
+diff --git a/node_modules/@capacitor/local-notifications/android/src/main/kotlin/com/capacitorjs/plugins/localnotifications/LocalNotificationManager.kt b/node_modules/@capacitor/local-notifications/android/src/main/kotlin/com/capacitorjs/plugins/localnotifications/LocalNotificationManager.kt
+index 72c31a7..c04d77a 100644
+--- a/node_modules/@capacitor/local-notifications/android/src/main/kotlin/com/capacitorjs/plugins/localnotifications/LocalNotificationManager.kt
++++ b/node_modules/@capacitor/local-notifications/android/src/main/kotlin/com/capacitorjs/plugins/localnotifications/LocalNotificationManager.kt
+@@ -251,13 +251,34 @@ class LocalNotificationManager(
+         if (actionTypeId != null) {
+             val actionGroup = storage.getActionGroup(actionTypeId)
+             for (notificationAction in actionGroup) {
+-                val actionIntent = buildIntent(localNotification, notificationAction.id)
+-                val actionPendingIntent = PendingIntent.getActivity(
+-                    context,
+-                    id + (notificationAction.id?.hashCode() ?: 0),
+-                    actionIntent,
+-                    flags
+-                )
++                val actionRequestCode = id + (notificationAction.id?.hashCode() ?: 0)
++                val actionPendingIntent = if (notificationAction.id == BACKGROUND_ACTION_ID) {
++                    // Levo Reminder : le bouton « Pris » est traité par un receiver de l'appli,
++                    // sans ouvrir l'activité (voir patches/ et TakenActionReceiver).
++                    val receiverIntent = Intent()
++                    receiverIntent.setClassName(context.packageName, BACKGROUND_ACTION_RECEIVER)
++                    receiverIntent.putExtra(NOTIFICATION_INTENT_KEY, id)
++                    receiverIntent.putExtra(ACTION_INTENT_KEY, notificationAction.id)
++                    receiverIntent.putExtra(NOTIFICATION_OBJ_INTENT_KEY, localNotification.source)
++                    (localNotification.extra as? JSONObject)?.let { extra ->
++                        receiverIntent.putExtra("medId", extra.optString("medId"))
++                        receiverIntent.putExtra("date", extra.optString("date"))
++                        receiverIntent.putExtra("level", extra.optInt("level", 0))
++                    }
++                    PendingIntent.getBroadcast(
++                        context,
++                        actionRequestCode,
++                        receiverIntent,
++                        PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE
++                    )
++                } else {
++                    PendingIntent.getActivity(
++                        context,
++                        actionRequestCode,
++                        buildIntent(localNotification, notificationAction.id),
++                        flags
++                    )
++                }
+                 val actionBuilder = NotificationCompat.Action.Builder(
+                     R.drawable.ic_transparent,
+                     notificationAction.title,
+@@ -510,6 +531,10 @@ class LocalNotificationManager(
+ 
+         private const val DEFAULT_PRESS_ACTION = "tap"
+ 
++        // Action traitée en arrière-plan par un BroadcastReceiver de l'appli (patch Levo Reminder).
++        private const val BACKGROUND_ACTION_ID = "taken"
++        private const val BACKGROUND_ACTION_RECEIVER = "com.clusmanl.levoreminder.TakenActionReceiver"
++
+         private var defaultSoundID = AssetUtil.RESOURCE_ID_ZERO_VALUE
+         private var defaultSmallIconID = AssetUtil.RESOURCE_ID_ZERO_VALUE
+ 

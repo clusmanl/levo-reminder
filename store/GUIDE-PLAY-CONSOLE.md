@@ -57,7 +57,7 @@ Répondre honnêtement « Oui » au langage grossier est important : une classif
 
 Pourquoi « Non » est juste : pour Google, une donnée est « collectée » quand elle quitte l'appareil. Levo Reminder n'envoie rien : pas de serveur, pas de statistiques, pas de publicité.
 
-Une seule nuance : `android:allowBackup="true"` laisse Android inclure les données dans la sauvegarde Google de l'utilisateur. C'est une fonction du système, pas une collecte par vous, et la politique de confidentialité la mentionne. Si vous préférez une réponse « Non » sans aucune nuance, passez `allowBackup` à `false` dans `android/app/src/main/AndroidManifest.xml`, au prix de la perte des données lors d'un changement de téléphone.
+`android:allowBackup` est déjà à `false` dans `android/app/src/main/AndroidManifest.xml`, et `res/xml/data_extraction_rules.xml` (Android 12+) ainsi que `res/xml/backup_rules.xml` (Android 11 et moins) excluent toutes les données de la sauvegarde Google ET du transfert vers un nouveau téléphone. Aucune nuance à apporter à la réponse « Non » ; la politique de confidentialité le précise. Contrepartie : les données ne suivent pas l'utilisateur quand il change de téléphone.
 
 Si la Console demande des précisions complémentaires :
 - Chiffrement en transit : sans objet (aucune donnée transmise).

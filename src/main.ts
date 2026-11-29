@@ -17,6 +17,7 @@ import './theme/overrides.css';
 
 import { useMedications } from './stores/medications';
 import { initNotifications } from './services/notifications';
+import { createNotificationHandlers } from './services/notificationHandlers';
 import { hideNavigationBar } from './services/systemBars';
 import { locale } from './i18n';
 
@@ -27,20 +28,29 @@ const app = createApp(App)
   .use(router);
 
 const store = useMedications();
+const { onOpen, onTaken } = createNotificationHandlers(store, (path) => router.push(path));
 
 (async () => {
-  await store.init();
-  await initNotifications(
-    // Clic sur une notification → page du médicament concerné.
-    (medId) => router.push(`/medication/${medId}`),
-    // Retour au premier plan → barre de navigation re-masquée, notifications replanifiées.
-    () => {
-      hideNavigationBar();
-      store.rescheduleAll();
-    },
-    // Bouton « Pris » de la notification → enregistré sans changer de page.
-    (medId, date) => { store.setIntake(medId, date, 'taken').catch(console.error); },
-  );
+  // L'appli doit se monter même si le stockage ou les notifications échouent.
+  try {
+    await store.init();
+  } catch (e) {
+    console.error(e);
+  }
+  try {
+    await initNotifications(
+      onOpen,
+      // Retour au premier plan → barre de navigation re-masquée, données relues (le bouton « Pris »
+      // a pu écrire en arrière-plan) puis notifications replanifiées.
+      () => {
+        hideNavigationBar();
+        store.reload().catch(console.error);
+      },
+      onTaken,
+    );
+  } catch (e) {
+    console.error(e);
+  }
   await router.isReady();
   app.mount('#app');
   hideNavigationBar();

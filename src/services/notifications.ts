@@ -1,17 +1,38 @@
 import { Capacitor } from '@capacitor/core';
 import { App } from '@capacitor/app';
 import { LocalNotifications } from '@capacitor/local-notifications';
-import { addDays, dateKey, isDue, type Medication } from '@/models/medication';
+import { addDays, dateKey, isDateKey, isDue, type Medication } from '@/models/medication';
 import { locale, t } from '@/i18n';
 import { MESSAGES } from './notificationMessages';
 
-const CHANNEL_ID = 'levo-reminders';
+const CHANNEL_ID = 'levo-reminders-v2';
+// Ancien canal (visibilité publique) : supprimé au démarrage, le nom ne doit pas s'afficher sur l'écran verrouillé.
+const LEGACY_CHANNEL_ID = 'levo-reminders';
 const ACTION_TYPE_ID = 'levo-intake';
 const ACTION_TAKEN = 'taken';
-/** Nombre de jours planifiés à l'avance (re-planifié à chaque ouverture de l'app). */
-const WINDOW_DAYS = 14;
+
+/** Horizon de planification, en jours (re-planifié à chaque ouverture de l'app). */
+export const HORIZON_DAYS = 365;
+/**
+ * Budget global de notifications en attente, tous médicaments confondus. Android limite
+ * à ~500 alarmes par appli ; on garde de la marge. Les plus proches dans le temps sont servies d'abord.
+ */
+export const MAX_NOTIFICATIONS = 400;
+/** Seules les N prochaines prises de chaque médicament reçoivent des relances ; les suivantes, le rappel seul. */
+export const REPEAT_INTAKES = 7;
+
+/*
+ * Identifiant = numId * 100000 + (jourDepuisEpoch % 1000) * 100 + niveau.
+ *  - jourDepuisEpoch : jours locaux depuis 1970-01-01 ; 1000 > 365 jours d'horizon, donc aucune collision
+ *    pour un même médicament. Le code natif (TakenActionReceiver) retrouve les relances d'un jour
+ *    avec id - id % 100.
+ *  - niveau : 0 = rappel, 1..10 = relances (< 100).
+ *  - Int32 : le plus grand id possible est numId * 100000 + 99910, donc numId <= 21473 (MAX_NUM_ID dans repository.ts).
+ *  - Annuler un médicament : Math.floor(id / ID_MED) === numId.
+ */
 const ID_MED = 100_000;
 const ID_DAY = 100;
+const ID_DAY_MODULO = 1000;
 
 const native = () => Capacitor.isNativePlatform();
 
@@ -29,11 +50,71 @@ export function messageFor(
   return { title: fill(title), body: fill(body) };
 }
 
-/* ---------- API ---------- */
+/* ---------- plan de notifications (logique pure) ---------- */
 
-export function notificationId(numId: number, dayOffset: number, level: number): number {
-  return numId * ID_MED + dayOffset * ID_DAY + level;
+/** Jours locaux écoulés depuis 1970-01-01 pour la date (locale) donnée. */
+export function epochDay(d: Date): number {
+  return Math.round(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86_400_000);
 }
+
+export function notificationId(numId: number, day: number, level: number): number {
+  return numId * ID_MED + (day % ID_DAY_MODULO) * ID_DAY + level;
+}
+
+export interface PlannedNotification {
+  id: number;
+  medId: string;
+  name: string;
+  /** Jour de la prise (YYYY-MM-DD). */
+  date: string;
+  level: number;
+  at: Date;
+}
+
+/**
+ * Notifications à planifier pour l'ensemble des médicaments.
+ * - Rappel (niveau 0) pour toutes les prises de l'horizon (jour dû, sans entrée au journal).
+ * - Relances seulement pour les REPEAT_INTAKES prochaines prises de chaque médicament.
+ * - Au-delà de `budget`, on ne garde que les notifications les plus proches dans le temps.
+ */
+export function planNotifications(
+  meds: Medication[],
+  now: Date = new Date(),
+  budget: number = MAX_NOTIFICATIONS,
+): PlannedNotification[] {
+  const candidates: PlannedNotification[] = [];
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+  for (const med of meds) {
+    if (!med.enabled) continue;
+    const [hh, mm] = med.time.split(':').map(Number);
+    let intakes = 0; // prises à venir déjà rencontrées pour ce médicament
+
+    for (let offset = 0; offset < HORIZON_DAYS; offset++) {
+      const day = addDays(today, offset);
+      const key = dateKey(day);
+      if (!isDue(med, key) || med.log[key]) continue;
+
+      const day0 = epochDay(day);
+      let counted = false;
+      for (let level = 0; level <= med.maxRepeats; level++) {
+        const at = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hh, mm + level * med.repeatIntervalMin);
+        if (at.getTime() <= now.getTime()) continue;
+        if (!counted) {
+          counted = true;
+          intakes++;
+        }
+        if (level > 0 && intakes > REPEAT_INTAKES) break;
+        candidates.push({ id: notificationId(med.numId, day0, level), medId: med.id, name: med.name, date: key, level, at });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => a.at.getTime() - b.at.getTime() || a.id - b.id);
+  return candidates.slice(0, Math.max(0, budget));
+}
+
+/* ---------- API ---------- */
 
 export async function ensurePermissions(): Promise<boolean> {
   if (!native()) return false;
@@ -60,12 +141,18 @@ export async function initNotifications(
 ) {
   if (!native()) return;
 
+  // Contenu masqué sur l'écran verrouillé (visibility 0 = PRIVATE) ; nouvel id car un canal existant ne se modifie pas.
+  try {
+    await LocalNotifications.deleteChannel({ id: LEGACY_CHANNEL_ID });
+  } catch {
+    /* absent : rien à supprimer */
+  }
   await LocalNotifications.createChannel({
     id: CHANNEL_ID,
     name: t.notifications.channelName,
     description: t.notifications.channelDescription,
     importance: 5,
-    visibility: 1,
+    visibility: 0,
     vibration: true,
   });
 
@@ -75,10 +162,12 @@ export async function initNotifications(
   });
 
   await LocalNotifications.addListener('localNotificationActionPerformed', (event) => {
-    const medId = event.notification.extra?.medId as string | undefined;
-    if (!medId) return;
-    const date = event.notification.extra?.date as string | undefined;
-    if (event.actionId === ACTION_TAKEN && date) onTaken(medId, date);
+    // Les extras viennent d'un intent : on ne leur fait pas confiance.
+    const extra = event.notification?.extra as Record<string, unknown> | undefined;
+    const medId = extra?.medId;
+    if (typeof medId !== 'string' || !medId) return;
+    const date = extra?.date;
+    if (event.actionId === ACTION_TAKEN && isDateKey(date)) onTaken(medId, date);
     else onOpen(medId);
   });
 
@@ -101,50 +190,57 @@ export async function cancelForMedication(med: Pick<Medication, 'id' | 'numId'>)
   if (shown.length) await LocalNotifications.removeDeliveredNotifications({ notifications: shown });
 }
 
-/** Re-planifie toutes les notifications d'un médicament pour les prochains jours. */
-export function scheduleForMedication(med: Medication): Promise<void> {
-  // Les replanifications s'enchaînent : sinon « Pris » et la reprise de l'app s'entremêlent.
-  const run = queue.then(() => doSchedule(med));
+export interface ScheduleOptions {
+  /** Médicament modifié : ses notifications déjà affichées sont retirées (celles des autres sont laissées en place). */
+  clearShownFor?: string;
+}
+
+/**
+ * Re-planifie les notifications de TOUS les médicaments (le budget est global).
+ * Les replanifications s'enchaînent : sinon « Pris » et la reprise de l'app s'entremêlent.
+ */
+export function scheduleAll(meds: Medication[], options: ScheduleOptions = {}): Promise<void> {
+  const run = queue.then(() => doScheduleAll(meds, options));
   queue = run.catch(() => {});
   return run;
 }
 
 let queue: Promise<void> = Promise.resolve();
 
-async function doSchedule(med: Medication) {
+async function doScheduleAll(meds: Medication[], { clearShownFor }: ScheduleOptions) {
   if (!native()) return;
-  await cancelForMedication(med);
-  if (!med.enabled) return;
 
-  const now = Date.now();
-  const [hh, mm] = med.time.split(':').map(Number);
-  const today = new Date();
-  const notifications: Parameters<typeof LocalNotifications.schedule>[0]['notifications'] = [];
+  const { notifications: pending } = await LocalNotifications.getPending();
+  if (pending.length) await LocalNotifications.cancel({ notifications: pending.map((n) => ({ id: n.id })) });
 
-  for (let offset = 0; offset < WINDOW_DAYS; offset++) {
-    const day = addDays(today, offset);
-    const key = dateKey(day);
-    if (!isDue(med, key) || med.log[key]) continue;
+  // Affichées : on ne retire que celles devenues sans objet (prise enregistrée, médicament supprimé,
+  // désactivé ou modifié), pas celles des autres jours ou médicaments.
+  const byId = new Map(meds.map((m) => [m.id, m]));
+  const { notifications: delivered } = await LocalNotifications.getDeliveredNotifications();
+  const stale = delivered.filter((n) => {
+    const medId = n.extra?.medId;
+    if (typeof medId !== 'string') return false;
+    const med = byId.get(medId);
+    if (!med || !med.enabled || medId === clearShownFor) return true;
+    const date = n.extra?.date;
+    return isDateKey(date) && Object.hasOwn(med.log, date);
+  });
+  if (stale.length) await LocalNotifications.removeDeliveredNotifications({ notifications: stale });
 
-    for (let level = 0; level <= med.maxRepeats; level++) {
-      const at = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hh, mm + level * med.repeatIntervalMin);
-      if (at.getTime() <= now) continue;
-      const { title, body } = messageFor(med.name, level);
-      notifications.push({
-        id: notificationId(med.numId, offset, level),
+  const plan = planNotifications(meds);
+  if (!plan.length) return;
+  await LocalNotifications.schedule({
+    notifications: plan.map((p) => {
+      const { title, body } = messageFor(p.name, p.level);
+      return {
+        id: p.id,
         title,
         body,
         channelId: CHANNEL_ID,
         actionTypeId: ACTION_TYPE_ID,
-        schedule: { at, allowWhileIdle: true },
-        extra: { medId: med.id, date: key, level },
-      });
-    }
-  }
-
-  if (notifications.length) await LocalNotifications.schedule({ notifications });
-}
-
-export async function scheduleAll(meds: Medication[]) {
-  for (const m of meds) await scheduleForMedication(m);
+        schedule: { at: p.at, allowWhileIdle: true },
+        extra: { medId: p.medId, date: p.date, level: p.level },
+      };
+    }),
+  });
 }
